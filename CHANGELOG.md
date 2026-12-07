@@ -7,6 +7,8 @@ This crate is pre-1.0, so a minor bump may carry breaking changes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
 ### Fixed
 
 - **Per-request memory leak in `AgentHandler` correlation cache.** Entries are
