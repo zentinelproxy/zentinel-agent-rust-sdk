@@ -19,7 +19,9 @@ use zentinel_agent_protocol::{AgentResponse, EventType};
 /// Maximum number of in-flight request correlation entries retained by [`AgentHandler`].
 pub const REQUEST_CACHE_MAX_ENTRIES: usize = 100_000;
 
-/// Maximum age of a correlation cache entry before it becomes eligible for sweep eviction.
+/// How long a correlation cache entry may go unused before it becomes eligible for
+/// sweep eviction. Each event that reads the entry restarts this period, so a long
+/// request or response body is not evicted while its chunks keep arriving.
 pub const REQUEST_CACHE_MAX_AGE: Duration = Duration::from_secs(120);
 
 /// Upper bound on expired entries removed per cache insert (amortized sweep work).
@@ -29,7 +31,7 @@ const REQUEST_CACHE_SWEEP_BUDGET: usize = 64;
 #[derive(Debug, Clone)]
 struct CachedRequest {
     request: Request,
-    inserted_at: Instant,
+    last_used: Instant,
 }
 
 /// A simplified agent trait for processing HTTP traffic.
@@ -196,12 +198,14 @@ impl<T: ConfigurableAgent> ConfigurableAgentExt for T {}
 /// When the declared [`AgentCapabilities`] include body/response/complete events,
 /// the handler caches each request keyed by correlation ID until:
 ///
+/// - the last request body chunk (`is_last`) is processed, when no response or
+///   completion event is declared;
 /// - response headers are processed (request body inspection is finished), unless
 ///   the agent also declared [`EventType::ResponseBodyChunk`];
 /// - the final response body chunk (`is_last`) is processed, when response body
 ///   inspection is declared;
 /// - [`AgentHandlerV2::on_request_complete`] runs; or
-/// - the entry exceeds [`REQUEST_CACHE_MAX_AGE`] and is removed by a bounded sweep, or
+/// - the entry goes unused for [`REQUEST_CACHE_MAX_AGE`] and is removed by a bounded sweep, or
 ///   the map is already at [`REQUEST_CACHE_MAX_ENTRIES`] and a new insert is refused.
 ///
 /// If the map is full, new inserts are **not** accepted (no LRU eviction) so a parked
@@ -268,7 +272,7 @@ impl<A: Agent> AgentHandler<A> {
         let now = Instant::now();
         let expired_keys: Vec<String> = cache
             .iter()
-            .filter(|(_, entry)| now.duration_since(entry.inserted_at) >= REQUEST_CACHE_MAX_AGE)
+            .filter(|(_, entry)| now.duration_since(entry.last_used) >= REQUEST_CACHE_MAX_AGE)
             .map(|(key, _)| key.clone())
             .take(REQUEST_CACHE_SWEEP_BUDGET)
             .collect();
@@ -291,10 +295,30 @@ impl<A: Agent> AgentHandler<A> {
             correlation_id,
             CachedRequest {
                 request,
-                inserted_at: Instant::now(),
+                last_used: Instant::now(),
             },
         );
         None
+    }
+
+    /// The cached request for `correlation_id`, marking the entry as used now.
+    async fn touch_cached(&self, correlation_id: &str) -> Option<Request> {
+        let mut cache = self.request_cache.write().await;
+        let entry = cache.get_mut(correlation_id)?;
+        entry.last_used = Instant::now();
+        Some(entry.request.clone())
+    }
+
+    /// Whether an event after the request body is declared, so the entry must
+    /// outlive the last request body chunk.
+    fn needs_entry_after_request_body(&self) -> bool {
+        [
+            EventType::ResponseHeaders,
+            EventType::ResponseBodyChunk,
+            EventType::RequestComplete,
+        ]
+        .into_iter()
+        .any(|event| self.capabilities.supports_event(event))
     }
 
     async fn remove_cached(&self, correlation_id: &str) {
@@ -342,41 +366,25 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
             }
         }
 
-        let decision = self.agent.on_request(&request).await;
-        let wants_more = decision.clone().build().needs_more;
-        let response = decision.build();
-
-        if self.correlation_cache_required()
-            && !wants_more
-            && !self
-                .capabilities
-                .supports_event(EventType::RequestBodyChunk)
-            && !self.capabilities.supports_event(EventType::ResponseHeaders)
-            && !self
-                .capabilities
-                .supports_event(EventType::ResponseBodyChunk)
-        {
-            // Only RequestComplete (or similar) remains; keep until complete or sweep.
-            if !self.capabilities.supports_event(EventType::RequestComplete) {
-                self.remove_cached(&correlation_id).await;
-            }
-        }
-
-        response
+        self.agent.on_request(&request).await.build()
     }
 
     async fn on_request_body_chunk(
         &self,
         event: zentinel_agent_protocol::RequestBodyChunkEvent,
     ) -> AgentResponse {
-        let cache = self.request_cache.read().await;
-        let Some(cached) = cache.get(&event.correlation_id) else {
+        let Some(request) = self.touch_cached(&event.correlation_id).await else {
             return missing_correlation_response();
         };
         let body = base64_decode(&event.data).unwrap_or_default();
-        let request_with_body = cached.request.clone().with_body(body);
-        drop(cache);
-        self.agent.on_request_body(&request_with_body).await.build()
+        let request_with_body = request.with_body(body);
+        let agent_response = self.agent.on_request_body(&request_with_body).await.build();
+
+        if event.is_last && !self.needs_entry_after_request_body() {
+            self.remove_cached(&event.correlation_id).await;
+        }
+
+        agent_response
     }
 
     async fn on_response_headers(
@@ -386,12 +394,9 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
         let response = Response::from_headers_event(&event);
         let correlation_id = event.correlation_id.clone();
 
-        let cache = self.request_cache.read().await;
-        let Some(cached) = cache.get(&correlation_id) else {
+        let Some(request) = self.touch_cached(&correlation_id).await else {
             return missing_correlation_response();
         };
-        let request = cached.request.clone();
-        drop(cache);
 
         let agent_response = self.agent.on_response(&request, &response).await.build();
 
@@ -409,8 +414,7 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
         &self,
         event: zentinel_agent_protocol::ResponseBodyChunkEvent,
     ) -> AgentResponse {
-        let cache = self.request_cache.read().await;
-        let Some(cached) = cache.get(&event.correlation_id) else {
+        let Some(request) = self.touch_cached(&event.correlation_id).await else {
             return missing_correlation_response();
         };
         let body = base64_decode(&event.data).unwrap_or_default();
@@ -421,8 +425,6 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
                 headers: HashMap::new(),
             })
             .with_body(body);
-        let request = cached.request.clone();
-        drop(cache);
 
         let agent_response = self
             .agent
@@ -654,6 +656,109 @@ mod tests {
         };
         let response = handler.on_request_body_chunk(body_event).await;
 
+        assert!(matches!(
+            response.decision,
+            ProtocolDecision::Block { status: 403, .. }
+        ));
+    }
+    fn body_chunk(
+        correlation_id: &str,
+        is_last: bool,
+    ) -> zentinel_agent_protocol::RequestBodyChunkEvent {
+        zentinel_agent_protocol::RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: String::new(),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_received: 0,
+        }
+    }
+
+    fn capabilities(events: &[EventType]) -> AgentCapabilities {
+        events.iter().fold(
+            AgentCapabilities::new("test-agent", "test-agent", env!("CARGO_PKG_VERSION"))
+                .with_event(EventType::RequestHeaders),
+            |caps, event| caps.with_event(*event),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_last_request_body_chunk_releases_entry_without_later_events() {
+        use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
+
+        let handler = AgentHandler::new(TestAgent)
+            .with_capabilities(capabilities(&[EventType::RequestBodyChunk]));
+
+        handler
+            .on_request_headers(sample_request_event("body"))
+            .await;
+        handler
+            .on_request_body_chunk(body_chunk("body", false))
+            .await;
+        assert_eq!(handler.cache_len().await, 1);
+        handler
+            .on_request_body_chunk(body_chunk("body", true))
+            .await;
+        assert_eq!(handler.cache_len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_last_request_body_chunk_keeps_entry_for_later_events() {
+        use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
+
+        for later in [
+            EventType::ResponseHeaders,
+            EventType::ResponseBodyChunk,
+            EventType::RequestComplete,
+        ] {
+            let handler = AgentHandler::new(TestAgent)
+                .with_capabilities(capabilities(&[EventType::RequestBodyChunk, later]));
+
+            handler
+                .on_request_headers(sample_request_event("body"))
+                .await;
+            handler
+                .on_request_body_chunk(body_chunk("body", true))
+                .await;
+            assert_eq!(handler.cache_len().await, 1, "{later:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_entry_in_use_outlives_max_age() {
+        use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
+
+        let handler = AgentHandler::new(TestAgent)
+            .with_capabilities(capabilities(&[EventType::RequestBodyChunk]));
+
+        handler
+            .on_request_headers(sample_request_event("slow"))
+            .await;
+        for _ in 0..4 {
+            tokio::time::advance(REQUEST_CACHE_MAX_AGE / 2).await;
+            let response = handler
+                .on_request_body_chunk(body_chunk("slow", false))
+                .await;
+            assert!(
+                matches!(response.decision, ProtocolDecision::Allow),
+                "{response:?}"
+            );
+            // A new request sweeps expired entries; the slow one is in use.
+            handler
+                .on_request_headers(sample_request_event("other"))
+                .await;
+            handler.remove_cached("other").await;
+        }
+        assert_eq!(handler.cache_len().await, 1);
+
+        tokio::time::advance(REQUEST_CACHE_MAX_AGE).await;
+        handler
+            .on_request_headers(sample_request_event("other"))
+            .await;
+        let response = handler
+            .on_request_body_chunk(body_chunk("slow", true))
+            .await;
         assert!(matches!(
             response.decision,
             ProtocolDecision::Block { status: 403, .. }

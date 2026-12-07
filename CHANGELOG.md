@@ -10,9 +10,10 @@ This crate is pre-1.0, so a minor bump may carry breaking changes.
 ### Fixed
 
 - **Per-request memory leak in `AgentHandler` correlation cache.** Entries are
-  released after response headers (and after the final response body chunk when
-  response body inspection is declared), on `RequestComplete`, via bounded TTL
-  sweep ([`REQUEST_CACHE_MAX_AGE`](https://docs.rs/zentinel-agent-sdk/latest/zentinel_agent_sdk/constant.REQUEST_CACHE_MAX_AGE.html)),
+  released after the last request body chunk when no later event is declared,
+  after response headers (and after the final response body chunk when
+  response body inspection is declared), on `RequestComplete`, via a bounded
+  sweep of entries unused for ([`REQUEST_CACHE_MAX_AGE`](https://docs.rs/zentinel-agent-sdk/latest/zentinel_agent_sdk/constant.REQUEST_CACHE_MAX_AGE.html)),
   and at a fixed cap ([`REQUEST_CACHE_MAX_ENTRIES`](https://docs.rs/zentinel-agent-sdk/latest/zentinel_agent_sdk/constant.REQUEST_CACHE_MAX_ENTRIES.html))
   without LRU eviction.
 
