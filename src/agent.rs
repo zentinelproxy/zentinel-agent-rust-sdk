@@ -65,6 +65,31 @@ pub trait Agent: Send + Sync + 'static {
         std::any::type_name::<Self>()
     }
 
+    /// The events this agent handles.
+    ///
+    /// The default is every event this trait has a hook for, so a hook you
+    /// implement is always called. For the events after the request headers
+    /// the SDK holds each request until the proxy reports it complete
+    /// (Zentinel 26.11_3 and later; with older versions until it has gone
+    /// unused for [`REQUEST_CACHE_MAX_AGE`]).
+    ///
+    /// Override this to hold less. An agent that only implements
+    /// [`Agent::on_request`] can return `vec![EventType::RequestHeaders]`, and
+    /// the SDK then holds nothing.
+    ///
+    /// Which events the proxy sends is set by `events` in its `agent` block,
+    /// not by this method. A body or response event that is sent but not listed
+    /// here is refused with a 403, unless another listed event kept the request.
+    fn events(&self) -> Vec<EventType> {
+        vec![
+            EventType::RequestHeaders,
+            EventType::RequestBodyChunk,
+            EventType::ResponseHeaders,
+            EventType::ResponseBodyChunk,
+            EventType::RequestComplete,
+        ]
+    }
+
     /// Called when the agent receives configuration from the proxy.
     ///
     /// Return `Ok(())` to accept the configuration, or `Err(message)`
@@ -92,9 +117,9 @@ pub trait Agent: Send + Sync + 'static {
     /// # Correlation cache
     ///
     /// If the proxy delivers a body chunk after the SDK has released the matching
-    /// correlation entry (response headers processed, TTL sweep, or cache at capacity),
+    /// correlation entry (see [`AgentHandler`] for when it does),
     /// the SDK **does not** call this method and instead returns a block decision to
-    /// the proxy (fail-closed). See [`AgentHandler`] for details.
+    /// the proxy (fail-closed).
     async fn on_request_body(&self, request: &Request) -> Decision {
         let _ = request;
         Decision::allow()
@@ -195,16 +220,21 @@ impl<T: ConfigurableAgent> ConfigurableAgentExt for T {}
 ///
 /// # Correlation cache
 ///
-/// When the declared [`AgentCapabilities`] include body/response/complete events,
-/// the handler caches each request keyed by correlation ID until:
+/// When the declared events ([`Agent::events`], or [`Self::with_capabilities`])
+/// include body/response/complete events, the handler caches each request keyed by
+/// correlation ID. If [`EventType::RequestComplete`] is declared, as it is by
+/// default, the entry stays until [`AgentHandlerV2::on_request_complete`] runs, so
+/// that [`Agent::on_request_complete`] gets the request. Otherwise it stays until:
 ///
 /// - the last request body chunk (`is_last`) is processed, when no response or
 ///   completion event is declared;
 /// - response headers are processed (request body inspection is finished), unless
 ///   the agent also declared [`EventType::ResponseBodyChunk`];
 /// - the final response body chunk (`is_last`) is processed, when response body
-///   inspection is declared;
-/// - [`AgentHandlerV2::on_request_complete`] runs; or
+///   inspection is declared.
+///
+/// In both cases it also ends when:
+///
 /// - the entry goes unused for [`REQUEST_CACHE_MAX_AGE`] and is removed by a bounded sweep, or
 ///   the map is already at [`REQUEST_CACHE_MAX_ENTRIES`] and a new insert is refused.
 ///
@@ -228,15 +258,19 @@ pub struct AgentHandler<A: Agent> {
 impl<A: Agent> AgentHandler<A> {
     /// Create a new handler wrapping the given agent.
     ///
-    /// Default capabilities declare only [`EventType::RequestHeaders`], so no
-    /// correlation cache is used unless you call [`Self::with_capabilities`].
+    /// The capabilities declare the events in [`Agent::events`], and always
+    /// [`EventType::RequestHeaders`].
     pub fn new(agent: A) -> Self {
         let name = agent.name().to_string();
+        let capabilities = agent.events().into_iter().fold(
+            AgentCapabilities::new(&name, &name, env!("CARGO_PKG_VERSION"))
+                .with_event(EventType::RequestHeaders),
+            AgentCapabilities::with_event,
+        );
         Self {
             agent: Arc::new(agent),
             request_cache: RwLock::new(HashMap::new()),
-            capabilities: AgentCapabilities::new(&name, &name, env!("CARGO_PKG_VERSION"))
-                .with_event(EventType::RequestHeaders),
+            capabilities,
         }
     }
 
@@ -321,6 +355,12 @@ impl<A: Agent> AgentHandler<A> {
         .any(|event| self.capabilities.supports_event(event))
     }
 
+    /// Whether the entry must outlive the response, for
+    /// [`Agent::on_request_complete`].
+    fn needs_entry_after_response(&self) -> bool {
+        self.capabilities.supports_event(EventType::RequestComplete)
+    }
+
     async fn remove_cached(&self, correlation_id: &str) {
         self.request_cache.write().await.remove(correlation_id);
     }
@@ -400,9 +440,10 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
 
         let agent_response = self.agent.on_response(&request, &response).await.build();
 
-        if !self
-            .capabilities
-            .supports_event(EventType::ResponseBodyChunk)
+        if !self.needs_entry_after_response()
+            && !self
+                .capabilities
+                .supports_event(EventType::ResponseBodyChunk)
         {
             self.remove_cached(&correlation_id).await;
         }
@@ -432,7 +473,7 @@ impl<A: Agent> AgentHandlerV2 for AgentHandler<A> {
             .await
             .build();
 
-        if event.is_last {
+        if event.is_last && !self.needs_entry_after_response() {
             self.remove_cached(&event.correlation_id).await;
         }
 
@@ -532,6 +573,139 @@ mod tests {
         }
     }
 
+    /// An agent that narrows its events to the request headers.
+    struct HeadersOnlyAgent;
+
+    #[async_trait]
+    impl Agent for HeadersOnlyAgent {
+        fn events(&self) -> Vec<EventType> {
+            vec![EventType::RequestHeaders]
+        }
+    }
+
+    /// Records which hooks ran, and declares nothing itself.
+    #[derive(Default)]
+    struct RecordingAgent(std::sync::Mutex<Vec<&'static str>>);
+
+    impl RecordingAgent {
+        fn record(&self, hook: &'static str) {
+            self.0.lock().unwrap().push(hook);
+        }
+    }
+
+    #[async_trait]
+    impl Agent for RecordingAgent {
+        async fn on_request(&self, _: &Request) -> Decision {
+            self.record("request");
+            Decision::allow()
+        }
+        async fn on_request_body(&self, _: &Request) -> Decision {
+            self.record("request-body");
+            Decision::allow()
+        }
+        async fn on_response(&self, _: &Request, _: &Response) -> Decision {
+            self.record("response");
+            Decision::allow()
+        }
+        async fn on_response_body(&self, _: &Request, _: &Response) -> Decision {
+            self.record("response-body");
+            Decision::allow()
+        }
+        async fn on_request_complete(&self, request: &Request, _: u16, _: u64) {
+            assert_eq!(request.path(), "/test");
+            self.record("complete");
+        }
+    }
+
+    fn response_headers(correlation_id: &str) -> zentinel_agent_protocol::ResponseHeadersEvent {
+        zentinel_agent_protocol::ResponseHeadersEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            headers: HashMap::new(),
+        }
+    }
+
+    fn response_chunk(correlation_id: &str) -> zentinel_agent_protocol::ResponseBodyChunkEvent {
+        zentinel_agent_protocol::ResponseBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: String::new(),
+            is_last: true,
+            total_size: None,
+            chunk_index: 0,
+            bytes_sent: 0,
+        }
+    }
+
+    fn complete(correlation_id: &str) -> zentinel_agent_protocol::RequestCompleteEvent {
+        serde_json::from_value(serde_json::json!({
+            "correlation_id": correlation_id,
+            "status": 200,
+            "duration_ms": 1,
+            "request_body_size": 0,
+            "response_body_size": 0,
+            "upstream_attempts": 1,
+            "error": null,
+        }))
+        .unwrap()
+    }
+
+    /// The handler the runners build calls every hook of an agent that
+    /// declares nothing, and releases the request at the end.
+    #[tokio::test]
+    async fn test_every_hook_runs_without_declaring_events() {
+        use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
+
+        let handler = AgentHandler::new(RecordingAgent::default());
+        let responses = [
+            handler.on_request_headers(sample_request_event("r")).await,
+            handler.on_request_body_chunk(body_chunk("r", true)).await,
+            handler.on_response_headers(response_headers("r")).await,
+            handler.on_response_body_chunk(response_chunk("r")).await,
+        ];
+        for response in &responses {
+            assert!(
+                matches!(response.decision, ProtocolDecision::Allow),
+                "{response:?}"
+            );
+        }
+        assert_eq!(handler.cache_len().await, 1);
+        handler.on_request_complete(complete("r")).await;
+
+        assert_eq!(
+            *handler.agent().0.lock().unwrap(),
+            [
+                "request",
+                "request-body",
+                "response",
+                "response-body",
+                "complete"
+            ]
+        );
+        assert_eq!(handler.cache_len().await, 0);
+    }
+
+    /// Without `RequestComplete` the response still releases the request.
+    #[tokio::test]
+    async fn test_response_releases_entry_when_complete_is_not_declared() {
+        use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
+
+        let handler = AgentHandler::new(TestAgent)
+            .with_capabilities(capabilities(&[EventType::ResponseHeaders]));
+        handler.on_request_headers(sample_request_event("a")).await;
+        handler.on_response_headers(response_headers("a")).await;
+        assert_eq!(handler.cache_len().await, 0);
+
+        let handler = AgentHandler::new(TestAgent).with_capabilities(capabilities(&[
+            EventType::ResponseHeaders,
+            EventType::ResponseBodyChunk,
+        ]));
+        handler.on_request_headers(sample_request_event("b")).await;
+        handler.on_response_headers(response_headers("b")).await;
+        assert_eq!(handler.cache_len().await, 1);
+        handler.on_response_body_chunk(response_chunk("b")).await;
+        assert_eq!(handler.cache_len().await, 0);
+    }
+
     #[tokio::test]
     async fn test_agent_handler() {
         let handler = AgentHandler::new(TestAgent);
@@ -600,7 +774,7 @@ mod tests {
     async fn test_request_cache_empty_for_headers_only_capabilities() {
         use zentinel_agent_protocol::v2::AgentHandlerV2 as ProtocolHandler;
 
-        let handler = AgentHandler::new(TestAgent);
+        let handler = AgentHandler::new(HeadersOnlyAgent);
         for i in 0..10_000 {
             handler
                 .on_request_headers(sample_request_event(&format!("cid-{i}")))

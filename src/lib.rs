@@ -90,7 +90,7 @@ pub use tracing;
 
 // Re-export protocol types that users might need
 pub use zentinel_agent_protocol::{
-    AgentResponse, Decision as ProtocolDecision, DetectionSeverity, GuardrailDetection,
+    AgentResponse, Decision as ProtocolDecision, DetectionSeverity, EventType, GuardrailDetection,
     GuardrailInspectEvent, GuardrailInspectionType, GuardrailResponse, HeaderOp,
     RequestHeadersEvent, RequestMetadata, ResponseHeadersEvent, TextSpan,
 };
@@ -106,6 +106,7 @@ pub mod prelude {
     pub use crate::request::Request;
     pub use crate::response::Response;
     pub use crate::runner::{AgentRunner, RunnerConfig};
+    pub use crate::EventType;
     pub use async_trait::async_trait;
 }
 

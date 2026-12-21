@@ -7,6 +7,33 @@ This crate is pre-1.0, so a minor bump may carry breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An agent served by `AgentRunner` or `AgentRunnerV2` gets its body, response
+  and completion events again** (#9). In 0.4.0 the handler declared the request
+  headers only, and the runners had no way to change that: `on_request_body`,
+  `on_response` and `on_response_body` were never called, and each of those
+  events was answered with a 403. The handler now declares every event `Agent`
+  has a hook for.
+- **`on_request_complete` is called for requests that got a response.** The
+  request was released with the response, so the hook ran only for requests
+  that never got one. When `RequestComplete` is declared, the request is now
+  held until that event.
+
+### Added
+
+- `Agent::events`: the events an agent handles. Override it to declare fewer,
+  so that the SDK holds less. `EventType` is exported, also in the prelude.
+
+### Changed
+
+- Agents that do not override `events` hold each request until the proxy reports
+  it complete, which Zentinel does from 26.11_3 on. Behind an older version the
+  requests stay until they have gone unused for `REQUEST_CACHE_MAX_AGE`, and an
+  agent with more than `REQUEST_CACHE_MAX_ENTRIES` of them answers new requests
+  with a 503 (above about 800 requests per second). Leave `RequestComplete` out
+  of `events` there.
+
 ## [0.4.0] - 2026-12-07
 
 ### Fixed

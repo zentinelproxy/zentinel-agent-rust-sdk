@@ -78,6 +78,21 @@ async fn on_request_complete(&self, request: &Request, status: u16, duration_ms:
 
 Called when request processing is complete. Use for logging or metrics.
 
+#### `events`
+
+The events the agent handles. The default is every event with a hook above.
+
+```rust
+fn events(&self) -> Vec<EventType> {
+    vec![EventType::RequestHeaders]
+}
+```
+
+For events after the request headers the SDK holds each request until the proxy
+reports it complete. An agent that only implements `on_request` can return the
+request headers alone, as here, and nothing is held. A body or response event
+that the proxy sends but the agent does not list is refused with a 403.
+
 ### Example Implementation
 
 ```rust
