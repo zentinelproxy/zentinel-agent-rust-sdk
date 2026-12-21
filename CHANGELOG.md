@@ -7,6 +7,11 @@ This crate is pre-1.0, so a minor bump may carry breaking changes.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
+0.4.0 was tagged but not published to crates.io. Coming from 0.3.0, read its
+changes below as well.
+
 ### Fixed
 
 - **An agent served by `AgentRunner` or `AgentRunnerV2` gets its body, response
