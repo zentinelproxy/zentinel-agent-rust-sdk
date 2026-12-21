@@ -124,7 +124,9 @@ zentinel-agent-sdk = { git = "https://github.com/zentinelproxy/zentinel-agent-ru
 
 - **`Agent`** (async trait): `on_request`, `on_request_body`, `on_response`,
   `on_response_body`, `on_request_complete`, `on_configure`. Every hook has a
-  default that allows, so implement only what you need.
+  default that allows, so implement only what you need. An agent that only
+  implements `on_request` can also return `vec![EventType::RequestHeaders]` from
+  `events`, so that the SDK does not hold its requests until they complete.
 - **`ConfigurableAgent`**: typed configuration deserialized with serde from the
   agent's `config` block.
 - **`Request` / `Response`**: header (case-insensitive), path, query, client IP,
