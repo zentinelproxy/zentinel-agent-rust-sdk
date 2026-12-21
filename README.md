@@ -26,7 +26,7 @@
 The SDK wraps `zentinel-agent-protocol` (the crate the proxy itself uses) in an
 `Agent` trait with one async hook per event, a `Decision` builder, and a
 runner that serves the agent on a Unix socket or over gRPC. It is published on
-crates.io as [`zentinel-agent-sdk`](https://crates.io/crates/zentinel-agent-sdk) 0.3.0.
+crates.io as [`zentinel-agent-sdk`](https://crates.io/crates/zentinel-agent-sdk) 0.4.1.
 
 Maturity: both transports work. The quick start below was run end to end
 against Zentinel 0.6.50 on 2026-10-21, over UDS with `AgentRunner` and over
@@ -112,7 +112,7 @@ cargo add anyhow
 
 The build compiles the protocol's protobuf definitions, so `protoc` must be on
 your `PATH` (`brew install protobuf`, `apt install protobuf-compiler`).
-Version 0.3.0 depends on `zentinel-agent-protocol` 0.6.
+Version 0.4.1 depends on `zentinel-agent-protocol` 0.6.
 
 To track `main` instead of the release:
 
